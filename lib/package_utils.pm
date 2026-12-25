@@ -52,12 +52,22 @@ sub install_package {
 
     if (is_transactional) {
         die "install_package: 'trup_reboot' and 'trup_apply' are mutually exclusive" if $args{trup_reboot} && $args{trup_apply};
-        record_info('install_package', $args{skip_trup}) if $args{skip_trup} =~ /\w+/;
+        record_info('install_package', $args{skip_trup}) if ($args{skip_trup} // '') =~ /\w+/;
         return if $args{skip_trup};
         $packages .= ' ' . ($args{trup_extra} // '');
         my $cmd = 'pkg in -l ' . $packages;
         $cmd = '-c ' . $cmd if $args{trup_continue} // 0;
-        $ret = trup_call($cmd, timeout => $args{timeout});
+        my $retries = $args{retries} // 3;
+        for my $i (1 .. $retries) {
+            eval { $ret = trup_call($cmd, timeout => $args{timeout}); };
+            last unless $@;
+            if ($i < $retries) {
+                record_info('trup retry', "transactional-update failed (attempt $i/$retries): $@. Retrying in 5s...", result => 'fail');
+                sleep 5;
+            } else {
+                die $@;
+            }
+        }
         reboot_on_changes if $args{trup_reboot};
         trup_apply if $args{trup_apply};
     }
@@ -137,7 +147,7 @@ sub uninstall_package {
 
     if (is_transactional) {
         die "uninstall_package: 'trup_reboot' and 'trup_apply' are mutually exclusive" if $args{trup_reboot} && $args{trup_apply};
-        record_info('uninstall_package', $args{skip_trup}) if $args{skip_trup} =~ /\w+/;
+        record_info('uninstall_package', $args{skip_trup}) if ($args{skip_trup} // '') =~ /\w+/;
         return if $args{skip_trup};
         $packages .= ' ' . ($args{trup_extra} // '');
         my $cmd = 'pkg remove ' . $packages;

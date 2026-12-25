@@ -28,6 +28,12 @@ sub run {
 
     my $server_nic = iface();
     my $config = 'network_bonding/kea-dhcp4.conf';
+
+    my $repo_host = is_sle ? 'updates.suse.com' : 'download.opensuse.org';
+    record_info('net debug', script_output('ip a; echo; ip r; echo; cat /etc/resolv.conf', proceed_on_failure => 1));
+    record_info('dns debug', script_output('resolvectl status 2>&1 || systemd-resolve --status 2>&1 || true', proceed_on_failure => 1));
+    script_run("for i in \$(seq 1 5); do getent hosts $repo_host & done; wait", timeout => 30);
+
     install_package('kea', trup_reboot => 1);
     mutex_create('kea_server_ready');
     barrier_create('kea_dhcp', 2);
@@ -52,9 +58,69 @@ sub run {
 }
 
 sub post_fail_hook {
-    my ($self) = shift;
+    my ($self) = @_;
+    select_serial_terminal;
+
+    my $log_file = '/tmp/kea_server_all_logs.log';
+    my $collector = <<'EOF';
+log_file="/tmp/kea_server_all_logs.log"
+{
+    echo "=========================================="
+    echo "=== Network & IP Configuration ==="
+    echo "=========================================="
+    ip a 2>&1
+    echo
+    ip r 2>&1
+    echo -e "\n=========================================="
+    echo "=== DNS & Resolver Status ==="
+    echo "=========================================="
+    ls -la /etc/resolv.conf 2>&1
+    echo "--- /etc/resolv.conf ---"
+    cat /etc/resolv.conf 2>&1
+    echo "--- resolvectl status ---"
+    resolvectl status 2>&1 || systemd-resolve --status 2>&1 || true
+    echo "--- DNS test query ---"
+    getent hosts updates.suse.com 2>&1 || true
+    getent hosts download.opensuse.org 2>&1 || true
+    echo -e "\n=========================================="
+    echo "=== NetworkManager & systemd-resolved Journal ==="
+    echo "=========================================="
+    journalctl -u NetworkManager -u systemd-resolved --no-pager 2>&1
+    echo -e "\n=========================================="
+    echo "=== Transactional Update Log ==="
+    echo "=========================================="
+    cat /var/log/transactional-update.log 2>&1
+    echo -e "\n=========================================="
+    echo "=== Zypper Log ==="
+    echo "=========================================="
+    cat /var/log/zypp/zypper.log 2>&1
+    echo -e "\n=========================================="
+    echo "=== Kea Services Journal ==="
+    echo "=========================================="
+    journalctl -u kea* -u kea-dhcp4* --no-pager 2>&1
+    echo -e "\n=========================================="
+    echo "=== Kea Config & Lease Files ==="
+    echo "=========================================="
+    [ -f /etc/kea/kea-dhcp4.conf ] && cat /etc/kea/kea-dhcp4.conf 2>&1
+    [ -f /var/lib/kea/kea-leases4.csv ] && cat /var/lib/kea/kea-leases4.csv 2>&1
+    echo -e "\n=========================================="
+    echo "=== Kea Log (/var/log/kea/kea.log) ==="
+    echo "=========================================="
+    cat /var/log/kea/kea.log 2>&1
+    echo -e "\n=========================================="
+    echo "=== System Journal Errors ==="
+    echo "=========================================="
+    journalctl -b -p err..emerg --no-pager 2>&1
+    echo -e "\n=========================================="
+    echo "=== Dmesg (recent) ==="
+    echo "=========================================="
+    dmesg 2>&1 | tail -n 100
+} > "$log_file"
+EOF
+    script_run($_) foreach (split /\n/, $collector);
+    upload_logs($log_file, failok => 1);
+
     $self->SUPER::post_fail_hook;
-    upload_logs('/var/log/kea/kea.log');
 }
 
 1;

@@ -311,6 +311,18 @@ sub restart_networking {
                 script_run 'ip -s link show; ip a; ip r; ip neigh show';
                 die "Multimachine gateway $gw is unreachable";
             }
+            if ($expected_nm_connectivity eq 'full') {
+                my $dns_target = get_var('MM_DNS_CHECK_HOST', is_opensuse ? 'download.opensuse.org' : 'updates.suse.com');
+                my $dns_ok = 0;
+                for my $attempt (1 .. 6) {
+                    if (script_run("getent hosts $dns_target") == 0) {
+                        $dns_ok = 1;
+                        last;
+                    }
+                    sleep 2;
+                }
+                record_info('DNS check', $dns_ok ? "DNS resolution for $dns_target is verified" : "DNS resolution for $dns_target not ready after network restart", result => $dns_ok ? 'ok' : 'fail');
+            }
         }
     } else {
         systemctl 'restart network';
