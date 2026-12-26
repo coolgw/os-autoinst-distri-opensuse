@@ -28,7 +28,7 @@ sub run {
     select_serial_terminal;
     delete $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS};
 
-    $self->run_dns_benchmark;
+    $self->run_normal_dns_test;
 
     my $server_nic = iface();
     my $config = 'network_bonding/kea-dhcp4.conf';
@@ -63,93 +63,99 @@ sub run_post_fail {
     return $self->SUPER::run_post_fail($msg);
 }
 
-sub run_dns_benchmark {
+sub run_normal_dns_test {
     my ($self) = @_;
-    my $script = q{#!/bin/bash
+    my $target = is_sle ? 'updates.suse.com' : 'download.opensuse.org';
+    my $script = <<"EOF";
+#!/bin/bash
 log="/tmp/kea_server_all_logs.log"
-echo "==========================================" >> "$log"
-echo "=== DNS Transition & Zypper Simulation Benchmark ===" >> "$log"
-echo "==========================================" >> "$log"
+exec >> "\$log" 2>&1
 
-conn=$(nmcli -t -f NAME,TYPE connection show --active | grep ethernet | head -n 1 | cut -d: -f1)
-conn=${conn:-"Wired Connection"}
-target="updates.suse.com"
+echo "=========================================="
+echo "=== Normal DNS Timeout & Recovery Test ==="
+echo "=========================================="
+echo "Start time: \$(date '+%Y-%m-%d %H:%M:%S')"
+target="$target"
+echo "Target domain: \$target"
+cat /etc/resolv.conf
 
-{
-echo "Connection profile: $conn"
-echo "Target domain: $target"
-echo "Baseline test before disconnect:"
-getent hosts "$target"
+timeout_detected=0
+timeout_query_dur=0
+recovery_dur=0
 
-echo -e "\n--------------------------------------------------"
-echo "RUN 1: Normal Single DNS Request after Reconnect"
-echo "--------------------------------------------------"
-nmcli connection down "$conn"
-t_up_start=$(date +%s%N)
-nmcli connection up "$conn"
-t_up_end=$(date +%s%N)
-up_ms=$(( (t_up_end - t_up_start) / 1000000 ))
-echo "Network reconnected in ${up_ms}ms"
-
-echo "Immediately sending sequential normal DNS requests:"
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    t_start=$(date +%s%N)
-    if res=$(getent hosts "$target" 2>&1); then
-        t_end=$(date +%s%N)
-        dur=$(( (t_end - t_start) / 1000000 ))
-        total=$(( (t_end - t_up_end) / 1000000 ))
-        echo "Normal Attempt $attempt: SUCCESS in ${dur}ms (total from connect: ${total}ms) -> $res"
-        break
-    else
-        t_end=$(date +%s%N)
-        dur=$(( (t_end - t_start) / 1000000 ))
-        total=$(( (t_end - t_up_end) / 1000000 ))
-        echo "Normal Attempt $attempt: FAILED in ${dur}ms (total from connect: ${total}ms)"
-        sleep 1
-    fi
-done
-
-echo -e "\n--------------------------------------------------"
-echo "RUN 2: Simulating Zypper 5 Parallel Requests after Reconnect"
-echo "--------------------------------------------------"
-nmcli connection down "$conn"
-t_up_start=$(date +%s%N)
-nmcli connection up "$conn"
-t_up_end=$(date +%s%N)
-up_ms=$(( (t_up_end - t_up_start) / 1000000 ))
-echo "Network reconnected in ${up_ms}ms"
-
-echo "Immediately launching 5 parallel DNS requests (simulating Zypper preloader):"
-rm -f /tmp/zypper_sim_*.log
-pids=""
-for w in 1 2 3 4 5; do
-    (
-        w_start=$(date +%s%N)
-        if w_res=$(getent hosts "$target" 2>&1); then
-            w_end=$(date +%s%N)
-            w_dur=$(( (w_end - w_start) / 1000000 ))
-            w_tot=$(( (w_end - t_up_end) / 1000000 ))
-            echo "Zypper Worker $w: SUCCESS in ${w_dur}ms (total from connect: ${w_tot}ms) -> $w_res" > /tmp/zypper_sim_$w.log
-        else
-            w_end=$(date +%s%N)
-            w_dur=$(( (w_end - w_start) / 1000000 ))
-            w_tot=$(( (w_end - t_up_end) / 1000000 ))
-            echo "Zypper Worker $w: FAILED in ${w_dur}ms (total from connect: ${w_tot}ms)" > /tmp/zypper_sim_$w.log
+# Test 10 consecutive normal sequential DNS queries
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    t_start=\$(date +%s%N)
+    if res=\$(getent hosts "\$target" 2>&1); then
+        t_end=\$(date +%s%N)
+        dur_ms=\$(( (t_end - t_start) / 1000000 ))
+        echo "Query \$i: SUCCESS in \${dur_ms}ms -> \$res"
+        # If query took 3000ms or longer, it hit a resolver timeout
+        if [ "\$dur_ms" -ge 3000 ]; then
+            timeout_detected=1
+            timeout_query_dur=\$dur_ms
+            echo "--> Query \$i exceeded 3000ms threshold (took \${dur_ms}ms)!"
+            break
         fi
-    ) &
-    pids="$pids $!"
+    else
+        t_end=\$(date +%s%N)
+        dur_ms=\$(( (t_end - t_start) / 1000000 ))
+        echo "Query \$i: FAILED in \${dur_ms}ms"
+        timeout_detected=1
+        timeout_query_dur=\$dur_ms
+        break
+    fi
+    sleep 1
 done
-wait $pids
-cat /tmp/zypper_sim_*.log
-rm -f /tmp/zypper_sim_*.log
 
-echo -e "\n=== Benchmark Finished at $(date '+%Y-%m-%d %H:%M:%S') ==="
-} >> "$log" 2>&1
-};
+# If timeout was detected, measure how much time it takes to recover
+if [ "\$timeout_detected" -eq 1 ]; then
+    echo -e "\\n=== DNS TIMEOUT DETECTED! Measuring recovery time... ==="
+    t_rec_start=\$(date +%s%N)
+    recovered=0
+    for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        t_poll_start=\$(date +%s%N)
+        if rec_res=\$(getent hosts "\$target" 2>&1); then
+            t_poll_end=\$(date +%s%N)
+            poll_dur=\$(( (t_poll_end - t_poll_start) / 1000000 ))
+            if [ "\$poll_dur" -lt 2000 ]; then
+                t_rec_end=\$(date +%s%N)
+                recovery_dur=\$(( (t_rec_end - t_rec_start) / 1000000 ))
+                echo "Recovery attempt \$r: SUCCESS in \${poll_dur}ms (recovery duration: \${recovery_dur}ms) -> \$rec_res"
+                recovered=1
+                break
+            else
+                echo "Recovery attempt \$r: Responded but slow (\${poll_dur}ms)"
+            fi
+        else
+            echo "Recovery attempt \$r: STILL FAILING"
+        fi
+        sleep 1
+    done
 
-    write_sut_file('/tmp/dns_benchmark.sh', $script);
-    script_run('bash /tmp/dns_benchmark.sh', timeout => 90);
-    script_run('rm -f /tmp/dns_benchmark.sh');
+    echo "=========================================="
+    echo "=== SUMMARY OF DNS TIMEOUT & RECOVERY ==="
+    echo "DNS Timeout Query Duration: \${timeout_query_dur}ms"
+    if [ "\$recovered" -eq 1 ]; then
+        echo "DNS Recovery Duration:      \${recovery_dur}ms"
+    else
+        echo "DNS Recovery Duration:      FAILED TO RECOVER within 30s"
+    fi
+    echo "=========================================="
+    exit 99
+fi
+
+echo "All 10 normal DNS queries completed without timeout."
+exit 0
+EOF
+
+    write_sut_file('/tmp/normal_dns_test.sh', $script);
+    my $ret = script_run('bash /tmp/normal_dns_test.sh', timeout => 120);
+    script_run('rm -f /tmp/normal_dns_test.sh');
+
+    if (defined $ret && $ret == 99) {
+        die "DNS timeout detected during normal DNS test! Aborting test to collect all traces.";
+    }
 }
 
 sub collect_and_upload_all_logs {
