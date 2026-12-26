@@ -17,7 +17,7 @@
 use Mojo::Base 'consoletest';
 use testapi;
 use lockapi;
-use utils qw(zypper_call systemctl);
+use utils qw(zypper_call systemctl write_sut_file);
 use network_utils 'iface';
 use serial_terminal 'select_serial_terminal';
 use version_utils qw(is_sle is_tumbleweed package_version_cmp);
@@ -27,6 +27,8 @@ sub run {
     my ($self) = @_;
     select_serial_terminal;
     delete $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS};
+
+    $self->run_dns_benchmark;
 
     my $server_nic = iface();
     my $config = 'network_bonding/kea-dhcp4.conf';
@@ -59,6 +61,95 @@ sub run_post_fail {
     my ($self, $msg) = @_;
     delete $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS};
     return $self->SUPER::run_post_fail($msg);
+}
+
+sub run_dns_benchmark {
+    my ($self) = @_;
+    my $script = q{#!/bin/bash
+log="/tmp/kea_server_all_logs.log"
+echo "==========================================" >> "$log"
+echo "=== DNS Transition & Zypper Simulation Benchmark ===" >> "$log"
+echo "==========================================" >> "$log"
+
+conn=$(nmcli -t -f NAME,TYPE connection show --active | grep ethernet | head -n 1 | cut -d: -f1)
+conn=${conn:-"Wired Connection"}
+target="updates.suse.com"
+
+{
+echo "Connection profile: $conn"
+echo "Target domain: $target"
+echo "Baseline test before disconnect:"
+getent hosts "$target"
+
+echo -e "\n--------------------------------------------------"
+echo "RUN 1: Normal Single DNS Request after Reconnect"
+echo "--------------------------------------------------"
+nmcli connection down "$conn"
+t_up_start=$(date +%s%N)
+nmcli connection up "$conn"
+t_up_end=$(date +%s%N)
+up_ms=$(( (t_up_end - t_up_start) / 1000000 ))
+echo "Network reconnected in ${up_ms}ms"
+
+echo "Immediately sending sequential normal DNS requests:"
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    t_start=$(date +%s%N)
+    if res=$(getent hosts "$target" 2>&1); then
+        t_end=$(date +%s%N)
+        dur=$(( (t_end - t_start) / 1000000 ))
+        total=$(( (t_end - t_up_end) / 1000000 ))
+        echo "Normal Attempt $attempt: SUCCESS in ${dur}ms (total from connect: ${total}ms) -> $res"
+        break
+    else
+        t_end=$(date +%s%N)
+        dur=$(( (t_end - t_start) / 1000000 ))
+        total=$(( (t_end - t_up_end) / 1000000 ))
+        echo "Normal Attempt $attempt: FAILED in ${dur}ms (total from connect: ${total}ms)"
+        sleep 1
+    fi
+done
+
+echo -e "\n--------------------------------------------------"
+echo "RUN 2: Simulating Zypper 5 Parallel Requests after Reconnect"
+echo "--------------------------------------------------"
+nmcli connection down "$conn"
+t_up_start=$(date +%s%N)
+nmcli connection up "$conn"
+t_up_end=$(date +%s%N)
+up_ms=$(( (t_up_end - t_up_start) / 1000000 ))
+echo "Network reconnected in ${up_ms}ms"
+
+echo "Immediately launching 5 parallel DNS requests (simulating Zypper preloader):"
+rm -f /tmp/zypper_sim_*.log
+pids=""
+for w in 1 2 3 4 5; do
+    (
+        w_start=$(date +%s%N)
+        if w_res=$(getent hosts "$target" 2>&1); then
+            w_end=$(date +%s%N)
+            w_dur=$(( (w_end - w_start) / 1000000 ))
+            w_tot=$(( (w_end - t_up_end) / 1000000 ))
+            echo "Zypper Worker $w: SUCCESS in ${w_dur}ms (total from connect: ${w_tot}ms) -> $w_res" > /tmp/zypper_sim_$w.log
+        else
+            w_end=$(date +%s%N)
+            w_dur=$(( (w_end - w_start) / 1000000 ))
+            w_tot=$(( (w_end - t_up_end) / 1000000 ))
+            echo "Zypper Worker $w: FAILED in ${w_dur}ms (total from connect: ${w_tot}ms)" > /tmp/zypper_sim_$w.log
+        fi
+    ) &
+    pids="$pids $!"
+done
+wait $pids
+cat /tmp/zypper_sim_*.log
+rm -f /tmp/zypper_sim_*.log
+
+echo -e "\n=== Benchmark Finished at $(date '+%Y-%m-%d %H:%M:%S') ==="
+} >> "$log" 2>&1
+};
+
+    write_sut_file('/tmp/dns_benchmark.sh', $script);
+    script_run('bash /tmp/dns_benchmark.sh', timeout => 90);
+    script_run('rm -f /tmp/dns_benchmark.sh');
 }
 
 sub collect_and_upload_all_logs {
