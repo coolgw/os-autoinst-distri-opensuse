@@ -66,33 +66,52 @@ sub collect_and_upload_all_logs {
     select_serial_terminal;
     type_string("\cc\n");
 
-    my $log = '/tmp/kea_server_all_logs.log';
-    script_run("echo '=== Log Collector Started ===' > $log");
+    my $log_file = '/tmp/kea_server_all_logs.log';
+    my $collect_cmd = "log_file='$log_file'; "
+      . '{ echo "=========================================="; '
+      . 'echo "=== Network & IP Configuration ==="; '
+      . 'echo "=========================================="; '
+      . 'ip a; echo; ip r; echo; ip neigh show; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== DNS & Resolver Status ==="; '
+      . 'echo "=========================================="; '
+      . 'ls -la /etc/resolv.conf; echo "--- /etc/resolv.conf ---"; cat /etc/resolv.conf; '
+      . 'echo "--- DNS test query ---"; getent hosts updates.suse.com 2>&1 || true; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== Base Snapshots resolv.conf (Test 1) ==="; '
+      . 'echo "=========================================="; '
+      . 'ls -la /.snapshots/*/snapshot/etc/resolv.conf 2>/dev/null; '
+      . 'head -n 20 /.snapshots/*/snapshot/etc/resolv.conf 2>/dev/null; '
+      . 'ls -la /.snapshots/*/snapshot/run 2>/dev/null; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== Nameserver Tests (Test 3) ==="; '
+      . 'echo "=========================================="; '
+      . 'for ns in $(awk "/nameserver/ {print \$2}" /etc/resolv.conf); do echo "--- NS \$ns ---"; ping -c 1 -W 2 \$ns 2>&1 || true; host -W 2 updates.suse.com \$ns 2>&1 || nslookup updates.suse.com \$ns 2>&1 || true; done; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== NetworkManager Journal ==="; '
+      . 'echo "=========================================="; '
+      . 'journalctl -u NetworkManager --no-pager; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== Transactional Update Log ==="; '
+      . 'echo "=========================================="; '
+      . 'cat /var/log/transactional-update.log 2>/dev/null; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== Zypper Log (Test 4) ==="; '
+      . 'echo "=========================================="; '
+      . 'ls -la /var/log/zypp/ 2>/dev/null; '
+      . 'tail -n 200 /var/log/zypp/zypper.log 2>/dev/null; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== System Journal Errors ==="; '
+      . 'echo "=========================================="; '
+      . 'journalctl -b -p err..emerg --no-pager; '
+      . 'echo -e "\n=========================================="; '
+      . 'echo "=== Dmesg (recent) ==="; '
+      . 'echo "=========================================="; '
+      . 'dmesg | tail -n 100; '
+      . "} > \$log_file 2>&1";
 
-    my @cmds = (
-        "echo '=== Network & Host DNS ===' >> $log",
-        "{ ip a; echo; ip r; echo; ip neigh; echo; ls -la /etc/resolv.conf; cat /etc/resolv.conf; } >> $log 2>&1",
-        "echo '=== Snapshots resolv.conf (Test 1) ===' >> $log",
-        "{ ls -la /.snapshots/*/snapshot/etc/resolv.conf; head -n 20 /.snapshots/*/snapshot/etc/resolv.conf; ls -la /.snapshots/*/snapshot/run; } >> $log 2>&1",
-        "echo '=== Nameservers (Test 3) ===' >> $log",
-"{ for ns in \$(awk '/nameserver/ {print \$2}' /etc/resolv.conf); do echo \"-- NS \$ns --\"; ping -c 1 -W 2 \$ns; host -W 2 updates.suse.com \$ns || nslookup updates.suse.com \$ns || true; done; getent hosts updates.suse.com; } >> $log 2>&1",
-        "echo '=== Transactional Update Log ===' >> $log",
-        "cat /var/log/transactional-update.log >> $log 2>&1",
-        "echo '=== Zypper Logs (Test 4) ===' >> $log",
-        "{ find /var/log /.snapshots -name 'zypper.log' -exec echo '== {} ==' \\; -exec tail -n 100 {} \\; ; } >> $log 2>&1",
-        "echo '=== NetworkManager Journal ===' >> $log",
-        "journalctl -u NetworkManager --no-pager >> $log 2>&1",
-        "echo '=== System Errors ===' >> $log",
-        "journalctl -b -p err..emerg --no-pager >> $log 2>&1",
-        "echo '=== Dmesg (recent) ===' >> $log",
-        "dmesg | tail -n 100 >> $log 2>&1",
-    );
-
-    for my $cmd (@cmds) {
-        script_run($cmd, timeout => 20);
-    }
-
-    upload_logs($log, failok => 1);
+    script_run($collect_cmd, timeout => 60);
+    upload_logs($log_file, failok => 1);
 }
 
 sub post_fail_hook {
