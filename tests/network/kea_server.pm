@@ -222,9 +222,11 @@ log_file='/tmp/kea_server_all_logs.log'
 } >> "$log_file" 2>&1
 };
 
-    write_sut_file('/tmp/collect_logs.sh', $script);
-    script_run('bash /tmp/collect_logs.sh', timeout => 60);
-    script_run('rm -f /tmp/collect_logs.sh');
+    eval {
+        write_sut_file('/tmp/collect_logs.sh', $script);
+        script_run('bash /tmp/collect_logs.sh', timeout => 60);
+        script_run('rm -f /tmp/collect_logs.sh');
+    };
 
     upload_logs($log_file, failok => 1);
 }
