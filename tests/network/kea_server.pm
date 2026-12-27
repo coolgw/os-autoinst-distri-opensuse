@@ -72,7 +72,7 @@ log="/tmp/kea_server_all_logs.log"
 exec >> "\$log" 2>&1
 
 echo "=========================================="
-echo "=== Normal DNS Timeout & Recovery Test ==="
+echo "=== Nslookup DNS Timeout & Recovery Test ==="
 echo "=========================================="
 echo "Start time: \$(date '+%Y-%m-%d %H:%M:%S')"
 target="$target"
@@ -83,13 +83,14 @@ timeout_detected=0
 timeout_query_dur=0
 recovery_dur=0
 
-# Test 10 consecutive normal sequential DNS queries
+# Test 10 consecutive nslookup DNS queries
 for i in 1 2 3 4 5 6 7 8 9 10; do
     t_start=\$(date +%s%N)
-    if res=\$(getent hosts "\$target" 2>&1); then
+    if res=\$(nslookup "\$target" 2>&1); then
         t_end=\$(date +%s%N)
         dur_ms=\$(( (t_end - t_start) / 1000000 ))
-        echo "Query \$i: SUCCESS in \${dur_ms}ms -> \$res"
+        addr=\$(echo "\$res" | grep -A 2 -E "Name:" | tr '\n' ' ')
+        echo "Query \$i: SUCCESS in \${dur_ms}ms -> \$addr"
         # If query took 3000ms or longer, it hit a resolver timeout
         if [ "\$dur_ms" -ge 3000 ]; then
             timeout_detected=1
@@ -100,7 +101,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
     else
         t_end=\$(date +%s%N)
         dur_ms=\$(( (t_end - t_start) / 1000000 ))
-        echo "Query \$i: FAILED in \${dur_ms}ms"
+        echo "Query \$i: FAILED in \${dur_ms}ms -> \$res"
         timeout_detected=1
         timeout_query_dur=\$dur_ms
         break
@@ -110,18 +111,19 @@ done
 
 # If timeout was detected, measure how much time it takes to recover
 if [ "\$timeout_detected" -eq 1 ]; then
-    echo -e "\\n=== DNS TIMEOUT DETECTED! Measuring recovery time... ==="
+    echo -e "\\n=== NSLOOKUP TIMEOUT DETECTED! Measuring recovery time... ==="
     t_rec_start=\$(date +%s%N)
     recovered=0
     for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
         t_poll_start=\$(date +%s%N)
-        if rec_res=\$(getent hosts "\$target" 2>&1); then
+        if rec_res=\$(nslookup "\$target" 2>&1); then
             t_poll_end=\$(date +%s%N)
             poll_dur=\$(( (t_poll_end - t_poll_start) / 1000000 ))
             if [ "\$poll_dur" -lt 2000 ]; then
                 t_rec_end=\$(date +%s%N)
                 recovery_dur=\$(( (t_rec_end - t_rec_start) / 1000000 ))
-                echo "Recovery attempt \$r: SUCCESS in \${poll_dur}ms (recovery duration: \${recovery_dur}ms) -> \$rec_res"
+                rec_addr=\$(echo "\$rec_res" | grep -A 2 -E "Name:" | tr '\n' ' ')
+                echo "Recovery attempt \$r: SUCCESS in \${poll_dur}ms (recovery duration: \${recovery_dur}ms) -> \$rec_addr"
                 recovered=1
                 break
             else
@@ -134,18 +136,18 @@ if [ "\$timeout_detected" -eq 1 ]; then
     done
 
     echo "=========================================="
-    echo "=== SUMMARY OF DNS TIMEOUT & RECOVERY ==="
-    echo "DNS Timeout Query Duration: \${timeout_query_dur}ms"
+    echo "=== SUMMARY OF NSLOOKUP TIMEOUT & RECOVERY ==="
+    echo "Nslookup Timeout Query Duration: \${timeout_query_dur}ms"
     if [ "\$recovered" -eq 1 ]; then
-        echo "DNS Recovery Duration:      \${recovery_dur}ms"
+        echo "Nslookup Recovery Duration:      \${recovery_dur}ms"
     else
-        echo "DNS Recovery Duration:      FAILED TO RECOVER within 30s"
+        echo "Nslookup Recovery Duration:      FAILED TO RECOVER within 30s"
     fi
     echo "=========================================="
     exit 99
 fi
 
-echo "All 10 normal DNS queries completed without timeout."
+echo "All 10 nslookup queries completed without timeout."
 exit 0
 EOF
 
@@ -154,7 +156,7 @@ EOF
     script_run('rm -f /tmp/normal_dns_test.sh');
 
     if (defined $ret && $ret == 99) {
-        die "DNS timeout detected during normal DNS test! Aborting test to collect all traces.";
+        die "DNS timeout detected by nslookup! Aborting test to collect all traces.";
     }
 }
 
