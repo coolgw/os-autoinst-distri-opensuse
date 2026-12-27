@@ -65,69 +65,73 @@ sub run_post_fail {
 
 sub run_normal_dns_test {
     my ($self) = @_;
+    my $target = is_sle ? 'updates.suse.com' : 'download.opensuse.org';
     my $script = <<"EOF";
 #!/bin/bash
 log="/tmp/kea_server_all_logs.log"
 exec >> "\$log" 2>&1
 
 echo "=========================================="
-echo "=== Interface Down/Up Link Flap vs Gateway Blackout Proof ==="
+echo "=== Interface Link Down/Up vs 30s Timeout Test ==="
 echo "=========================================="
 echo "Start time: \$(date '+%Y-%m-%d %H:%M:%S')"
+dev="enp0s3"
 gw="10.0.2.2"
+dns1="10.144.53.53"
+target="$target"
 conn=\$(nmcli -t -f NAME,TYPE connection show --active | grep ethernet | head -n 1 | cut -d: -f1)
 conn=\${conn:-"Wired Connection"}
 
-dns1="10.144.53.53"
-
-echo "Active connection: \$conn"
+echo "Device: \$dev"
+echo "Connection: \$conn"
 echo "Gateway IP: \$gw"
 echo "DNS1 IP: \$dns1"
+echo "Target domain: \$target"
+ip a show dev "\$dev"
 ip r
 ip neigh show
 
 echo -e "\\n=========================================="
-echo "=== Phase 1: Stable Baseline (10 Pings, No Down/Up) ==="
+echo "=== Step 1: Stable Baseline (5 Pings to Gateway) ==="
 echo "=========================================="
-base_success=0
-base_fail=0
-for i in 1 2 3 4 5 6 7 8 9 10; do
+base_ok=0
+for i in 1 2 3 4 5; do
     t_start=\$(date +%s%N)
     if res=\$(ping -c 1 -W 1 "\$gw" 2>&1); then
         t_end=\$(date +%s%N)
         dur_ms=\$(( (t_end - t_start) / 1000000 ))
         rtt=\$(echo "\$res" | grep "rtt min" || echo "\$res" | grep -o "[0-9.]* ms" | tail -n 1)
-        echo "Baseline Ping \$i: SUCCESS in \${dur_ms}ms (\$rtt)"
-        base_success=\$((base_success + 1))
+        echo "Baseline Ping \$i to Gateway: SUCCESS in \${dur_ms}ms (\$rtt)"
+        base_ok=\$((base_ok + 1))
     else
-        echo "Baseline Ping \$i: FAILED"
-        base_fail=\$((base_fail + 1))
+        echo "Baseline Ping \$i to Gateway: FAILED"
     fi
     sleep 0.5
 done
-echo "Baseline result: \$base_success/10 succeeded, \$base_fail/10 failed"
+echo "Baseline result: \$base_ok/5 succeeded"
 
 echo -e "\\n=========================================="
-echo "=== Phase 2: Trigger - Cycling Connection Down and Up ==="
+echo "=== Step 2: Triggering Interface Link Carrier Drop (Down/Up) ==="
 echo "=========================================="
-echo "Executing: nmcli connection down '\$conn' at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
-t_down_start=\$(date +%s%N)
-nmcli connection down "\$conn"
-t_down_end=\$(date +%s%N)
-down_ms=\$(( (t_down_end - t_down_start) / 1000000 ))
-echo "Deactivated in \${down_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+echo "Executing: ip link set dev '\$dev' down at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+ip link set dev "\$dev" down
+sleep 2
 
-echo "Executing: nmcli connection up '\$conn' at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+echo "Executing: ip link set dev '\$dev' up at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
 t_up_start=\$(date +%s%N)
-nmcli connection up "\$conn"
+ip link set dev "\$dev" up
+
+# Ensure NetworkManager reconnects the profile
+nmcli connection up "\$conn" 2>&1 || true
+
 t_up_end=\$(date +%s%N)
 up_ms=\$(( (t_up_end - t_up_start) / 1000000 ))
-echo "Re-activated in \${up_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+echo "Link restored in \${up_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
 
 echo -e "\\n=========================================="
-echo "=== Phase 3: Immediate Gateway & DNS1 Monitoring After Down/Up ==="
+echo "=== Step 3: Second-by-Second Gateway, DNS1 & Resolution Monitoring ==="
 echo "=========================================="
-flap_blackout_detected=0
+timeout_detected=0
 first_drop_sec=0
 recovery_sec=0
 
@@ -137,6 +141,8 @@ for sec in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 
     rc_gw=\$?
     res_dns1=\$(ping -c 1 -W 1 "\$dns1" 2>&1)
     rc_dns1=\$?
+    res_name=\$(getent hosts "\$target" 2>&1)
+    rc_name=\$?
     t_p_end=\$(date +%s%N)
     from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
 
@@ -145,19 +151,20 @@ for sec in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 
 
     status_gw=\$([ \$rc_gw -eq 0 ] && echo "OK (\$rtt_gw)" || echo "DROP")
     status_dns1=\$([ \$rc_dns1 -eq 0 ] && echo "OK (\$rtt_dns1)" || echo "DROP")
+    status_name=\$([ \$rc_name -eq 0 ] && echo "OK" || echo "FAIL")
 
-    echo "Second \$sec (+\${from_up}ms): Gateway: \$status_gw | DNS1: \$status_dns1"
+    echo "Second \$sec (+\${from_up}ms): Gateway: \$status_gw | DNS1: \$status_dns1 | Resolve: \$status_name"
 
-    if [ \$rc_gw -ne 0 ] || [ \$rc_dns1 -ne 0 ]; then
-        if [ "\$flap_blackout_detected" -eq 0 ]; then
-            flap_blackout_detected=1
+    if [ \$rc_gw -ne 0 ] || [ \$rc_dns1 -ne 0 ] || [ \$rc_name -ne 0 ]; then
+        if [ "\$timeout_detected" -eq 0 ]; then
+            timeout_detected=1
             first_drop_sec=\$sec
-            echo "--> PACKET DROP DETECTED at Second \$sec (+\${from_up}ms)!"
+            echo "--> TIMEOUT / PACKET DROP DETECTED at Second \$sec (+\${from_up}ms)!"
         fi
     else
-        if [ "\$flap_blackout_detected" -eq 1 ] && [ "\$recovery_sec" -eq 0 ]; then
+        if [ "\$timeout_detected" -eq 1 ] && [ "\$recovery_sec" -eq 0 ]; then
             recovery_sec=\$sec
-            echo "--> RECOVERED at Second \$sec (+\${from_up}ms)!"
+            echo "--> FULL RECOVERY at Second \$sec (+\${from_up}ms)!"
             break
         fi
     fi
@@ -165,27 +172,23 @@ for sec in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 
 done
 
 echo -e "\\n=========================================="
-echo "=== Phase 4: Kernel Carrier & Driver Events ==="
+echo "=== Step 4: Kernel Carrier & Driver Events ==="
 echo "=========================================="
 dmesg | grep -E "enp0s3|carrier|virtio_net|link" | tail -n 30
 journalctl -u NetworkManager --no-pager | grep -E "carrier|state change|enp0s3" | tail -n 30
 
 echo -e "\\n=========================================="
-echo "=== SUMMARY OF DOWN/UP PROOF EXPERIMENT ==="
-echo "Stable Baseline (No Flap): \$base_success/10 success (\$base_fail dropped)"
-if [ "\$flap_blackout_detected" -eq 1 ]; then
+echo "=== SUMMARY OF LINK FLAP EXPERIMENT ==="
+echo "Baseline (Before Link Drop): \$base_ok/5 success"
+if [ "\$timeout_detected" -eq 1 ]; then
     blackout_dur=\$((recovery_sec - first_drop_sec))
-    echo "Flap Blackout:             CONFIRMED! Dropped at Second \$first_drop_sec, Recovered at Second \$recovery_sec"
-    echo "Blackout Duration:         ~\${blackout_dur} seconds"
-else
-    echo "Flap Blackout:             NOT OBSERVED"
-fi
-echo "=========================================="
-
-if [ "\$flap_blackout_detected" -eq 1 ]; then
+    echo "30s Timeout / Drop:          CONFIRMED! Dropped at Second \$first_drop_sec, Recovered at Second \$recovery_sec"
+    echo "Blackout Duration:           ~\${blackout_dur} seconds"
     exit 99
+else
+    echo "30s Timeout / Drop:          NOT DETECTED (All requests succeeded)"
+    exit 0
 fi
-exit 0
 EOF
 
     write_sut_file('/tmp/normal_dns_test.sh', $script);
@@ -195,7 +198,9 @@ EOF
     $self->collect_and_upload_all_logs;
 
     if (defined $ret && $ret == 99) {
-        die "Interface down/up blackout confirmed! Log uploaded to kea_server_all_logs.log.";
+        die "Interface link down/up 30-second timeout CONFIRMED! Trace uploaded to kea_server_all_logs.log.";
+    } else {
+        die "Interface link down/up test completed: NO 30-second timeout occurred (ret=$ret). Trace uploaded to kea_server_all_logs.log.";
     }
 }
 
