@@ -71,95 +71,110 @@ log="/tmp/kea_server_all_logs.log"
 exec >> "\$log" 2>&1
 
 echo "=========================================="
-echo "=== Gateway vs External DNS Reachability & Hop Trace ==="
+echo "=== Interface Down/Up Link Flap vs Gateway Blackout Proof ==="
 echo "=========================================="
 echo "Start time: \$(date '+%Y-%m-%d %H:%M:%S')"
 gw="10.0.2.2"
-dns1="10.144.53.53"
-dns2="10.144.53.54"
+conn=\$(nmcli -t -f NAME,TYPE connection show --active | grep ethernet | head -n 1 | cut -d: -f1)
+conn=\${conn:-"Wired Connection"}
 
+echo "Active connection: \$conn"
+echo "Gateway IP: \$gw"
 ip r
 ip neigh show
-ip -s link show dev enp0s3
 
-timeout_detected=0
-timeout_query_dur=0
-recovery_dur=0
-
-# Test consecutive pings to Gateway vs Primary DNS vs Secondary DNS
+echo -e "\\n=========================================="
+echo "=== Phase 1: Stable Baseline (10 Pings, No Down/Up) ==="
+echo "=========================================="
+base_success=0
+base_fail=0
 for i in 1 2 3 4 5 6 7 8 9 10; do
-    echo "--- Round \$i ---"
-    res_gw=\$(ping -c 1 -W 1 "\$gw" 2>&1)
-    rc_gw=\$?
-    rtt_gw=\$(echo "\$res_gw" | grep "rtt min" || echo "\$res_gw" | grep -o "[0-9.]* ms" | tail -n 1)
-
-    res_dns2=\$(ping -c 1 -W 1 "\$dns2" 2>&1)
-    rc_dns2=\$?
-    rtt_dns2=\$(echo "\$res_dns2" | grep "rtt min" || echo "\$res_dns2" | grep -o "[0-9.]* ms" | tail -n 1)
-
     t_start=\$(date +%s%N)
-    res_dns1=\$(ping -c 1 -W 2 "\$dns1" 2>&1)
-    rc_dns1=\$?
-    t_end=\$(date +%s%N)
-    dur_ms=\$(( (t_end - t_start) / 1000000 ))
-    rtt_dns1=\$(echo "\$res_dns1" | grep "rtt min" || echo "\$res_dns1" | grep -o "[0-9.]* ms" | tail -n 1)
-
-    echo "Gateway (\$gw): \$([ \$rc_gw -eq 0 ] && echo "SUCCESS (\$rtt_gw)" || echo "FAILED")"
-    echo "DNS2 (\$dns2):    \$([ \$rc_dns2 -eq 0 ] && echo "SUCCESS (\$rtt_dns2)" || echo "FAILED")"
-    echo "DNS1 (\$dns1):    \$([ \$rc_dns1 -eq 0 ] && echo "SUCCESS in \${dur_ms}ms (\$rtt_dns1)" || echo "FAILED in \${dur_ms}ms")"
-
-    if [ \$rc_dns1 -ne 0 ] || [ "\$dur_ms" -ge 2000 ]; then
-        timeout_detected=1
-        timeout_query_dur=\$dur_ms
-        echo "--> Packet drop / timeout detected on DNS1 (\$dns1) on Round \$i!"
-        echo "Interface packet drop statistics:"
-        ip -s link show dev enp0s3
-        echo "Hop tracing to \$dns1:"
-        if command -v tracepath >/dev/null 2>&1; then
-            tracepath -n -m 5 "\$dns1" 2>&1 || true
-        elif command -v traceroute >/dev/null 2>&1; then
-            traceroute -n -m 5 -w 1 "\$dns1" 2>&1 || true
-        fi
-        break
+    if res=\$(ping -c 1 -W 1 "\$gw" 2>&1); then
+        t_end=\$(date +%s%N)
+        dur_ms=\$(( (t_end - t_start) / 1000000 ))
+        rtt=\$(echo "\$res" | grep "rtt min" || echo "\$res" | grep -o "[0-9.]* ms" | tail -n 1)
+        echo "Baseline Ping \$i: SUCCESS in \${dur_ms}ms (\$rtt)"
+        base_success=\$((base_success + 1))
+    else
+        echo "Baseline Ping \$i: FAILED"
+        base_fail=\$((base_fail + 1))
     fi
-    sleep 1
+    sleep 0.5
+done
+echo "Baseline result: \$base_success/10 succeeded, \$base_fail/10 failed"
+
+echo -e "\\n=========================================="
+echo "=== Phase 2: Trigger - Cycling Connection Down and Up ==="
+echo "=========================================="
+echo "Executing: nmcli connection down '\$conn' at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+t_down_start=\$(date +%s%N)
+nmcli connection down "\$conn"
+t_down_end=\$(date +%s%N)
+down_ms=\$(( (t_down_end - t_down_start) / 1000000 ))
+echo "Deactivated in \${down_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+
+echo "Executing: nmcli connection up '\$conn' at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+t_up_start=\$(date +%s%N)
+nmcli connection up "\$conn"
+t_up_end=\$(date +%s%N)
+up_ms=\$(( (t_up_end - t_up_start) / 1000000 ))
+echo "Re-activated in \${up_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
+
+echo -e "\\n=========================================="
+echo "=== Phase 3: Immediate Gateway Pings After Down/Up ==="
+echo "=========================================="
+flap_blackout_detected=0
+first_drop_sec=0
+recovery_sec=0
+
+for sec in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35; do
+    t_p_start=\$(date +%s%N)
+    if res=\$(ping -c 1 -W 1 "\$gw" 2>&1); then
+        t_p_end=\$(date +%s%N)
+        dur_ms=\$(( (t_p_end - t_p_start) / 1000000 ))
+        rtt=\$(echo "\$res" | grep "rtt min" || echo "\$res" | grep -o "[0-9.]* ms" | tail -n 1)
+        from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
+        echo "Second \$sec (+\${from_up}ms from up): SUCCESS in \${dur_ms}ms (\$rtt)"
+        if [ "\$flap_blackout_detected" -eq 1 ] && [ "\$recovery_sec" -eq 0 ]; then
+            recovery_sec=\$sec
+            echo "--> GATEWAY RECOVERED at Second \$sec (+\${from_up}ms from up)!"
+            break
+        fi
+    else
+        t_p_end=\$(date +%s%N)
+        from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
+        echo "Second \$sec (+\${from_up}ms from up): FAILED (PACKET DROPPED)"
+        if [ "\$flap_blackout_detected" -eq 0 ]; then
+            flap_blackout_detected=1
+            first_drop_sec=\$sec
+            echo "--> FIRST GATEWAY DROP DETECTED at Second \$sec (+\${from_up}ms from up)!"
+        fi
+    fi
+    sleep 0.5
 done
 
-if [ "\$timeout_detected" -eq 1 ]; then
-    echo -e "\\n=== PACKET LOSS ON DNS1! Measuring recovery time and comparing Gateway / DNS2... ==="
-    t_rec_start=\$(date +%s%N)
-    recovered=0
-    for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-        p_gw=\$(ping -c 1 -W 1 "\$gw" >/dev/null 2>&1 && echo "UP" || echo "DOWN")
-        p_dns2=\$(ping -c 1 -W 1 "\$dns2" >/dev/null 2>&1 && echo "UP" || echo "DOWN")
-        t_poll_start=\$(date +%s%N)
-        if rec_res=\$(ping -c 1 -W 2 "\$dns1" 2>&1); then
-            t_poll_end=\$(date +%s%N)
-            poll_dur=\$(( (t_poll_end - t_poll_start) / 1000000 ))
-            t_rec_end=\$(date +%s%N)
-            recovery_dur=\$(( (t_rec_end - t_rec_start) / 1000000 ))
-            echo "Recovery attempt \$r: DNS1 SUCCESS in \${poll_dur}ms [Gateway: \$p_gw, DNS2: \$p_dns2] (recovery duration: \${recovery_dur}ms)"
-            recovered=1
-            break
-        else
-            echo "Recovery attempt \$r: DNS1 STILL FAILING [Gateway: \$p_gw, DNS2: \$p_dns2]"
-        fi
-        sleep 1
-    done
+echo -e "\\n=========================================="
+echo "=== Phase 4: Kernel Carrier & Driver Events ==="
+echo "=========================================="
+dmesg | grep -E "enp0s3|carrier|virtio_net|link" | tail -n 30
+journalctl -u NetworkManager --no-pager | grep -E "carrier|state change|enp0s3" | tail -n 30
 
-    echo "=========================================="
-    echo "=== SUMMARY OF REACHABILITY ISOLATION ==="
-    echo "DNS1 Timeout Duration:  \${timeout_query_dur}ms"
-    if [ "\$recovered" -eq 1 ]; then
-        echo "DNS1 Recovery Duration: \${recovery_dur}ms"
-    else
-        echo "DNS1 Recovery Duration: FAILED TO RECOVER within 30s"
-    fi
-    echo "=========================================="
+echo -e "\\n=========================================="
+echo "=== SUMMARY OF DOWN/UP PROOF EXPERIMENT ==="
+echo "Stable Baseline (No Flap): \$base_success/10 success (\$base_fail dropped)"
+if [ "\$flap_blackout_detected" -eq 1 ]; then
+    blackout_dur=\$((recovery_sec - first_drop_sec))
+    echo "Flap Blackout:             CONFIRMED! Dropped at Second \$first_drop_sec, Recovered at Second \$recovery_sec"
+    echo "Blackout Duration:         ~\${blackout_dur} seconds"
+else
+    echo "Flap Blackout:             NOT OBSERVED"
+fi
+echo "=========================================="
+
+if [ "\$flap_blackout_detected" -eq 1 ]; then
     exit 99
 fi
-
-echo "All 10 reachability rounds completed without timeout."
 exit 0
 EOF
 
@@ -168,7 +183,7 @@ EOF
     script_run('rm -f /tmp/normal_dns_test.sh');
 
     if (defined $ret && $ret == 99) {
-        die "Packet loss detected for 10.144.53.53! Aborting test to collect all traces.";
+        die "Interface down/up blackout confirmed! Aborting test to collect all traces.";
     }
 }
 
