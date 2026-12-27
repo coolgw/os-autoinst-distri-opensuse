@@ -78,8 +78,11 @@ gw="10.0.2.2"
 conn=\$(nmcli -t -f NAME,TYPE connection show --active | grep ethernet | head -n 1 | cut -d: -f1)
 conn=\${conn:-"Wired Connection"}
 
+dns1="10.144.53.53"
+
 echo "Active connection: \$conn"
 echo "Gateway IP: \$gw"
+echo "DNS1 IP: \$dns1"
 ip r
 ip neigh show
 
@@ -122,7 +125,7 @@ up_ms=\$(( (t_up_end - t_up_start) / 1000000 ))
 echo "Re-activated in \${up_ms}ms at \$(date '+%Y-%m-%d %H:%M:%S.%3N')"
 
 echo -e "\\n=========================================="
-echo "=== Phase 3: Immediate Gateway Pings After Down/Up ==="
+echo "=== Phase 3: Immediate Gateway & DNS1 Monitoring After Down/Up ==="
 echo "=========================================="
 flap_blackout_detected=0
 first_drop_sec=0
@@ -130,25 +133,32 @@ recovery_sec=0
 
 for sec in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35; do
     t_p_start=\$(date +%s%N)
-    if res=\$(ping -c 1 -W 1 "\$gw" 2>&1); then
-        t_p_end=\$(date +%s%N)
-        dur_ms=\$(( (t_p_end - t_p_start) / 1000000 ))
-        rtt=\$(echo "\$res" | grep "rtt min" || echo "\$res" | grep -o "[0-9.]* ms" | tail -n 1)
-        from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
-        echo "Second \$sec (+\${from_up}ms from up): SUCCESS in \${dur_ms}ms (\$rtt)"
-        if [ "\$flap_blackout_detected" -eq 1 ] && [ "\$recovery_sec" -eq 0 ]; then
-            recovery_sec=\$sec
-            echo "--> GATEWAY RECOVERED at Second \$sec (+\${from_up}ms from up)!"
-            break
-        fi
-    else
-        t_p_end=\$(date +%s%N)
-        from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
-        echo "Second \$sec (+\${from_up}ms from up): FAILED (PACKET DROPPED)"
+    res_gw=\$(ping -c 1 -W 1 "\$gw" 2>&1)
+    rc_gw=\$?
+    res_dns1=\$(ping -c 1 -W 1 "\$dns1" 2>&1)
+    rc_dns1=\$?
+    t_p_end=\$(date +%s%N)
+    from_up=\$(( (t_p_end - t_up_end) / 1000000 ))
+
+    rtt_gw=\$(echo "\$res_gw" | grep -o "[0-9.]* ms" | tail -n 1)
+    rtt_dns1=\$(echo "\$res_dns1" | grep -o "[0-9.]* ms" | tail -n 1)
+
+    status_gw=\$([ \$rc_gw -eq 0 ] && echo "OK (\$rtt_gw)" || echo "DROP")
+    status_dns1=\$([ \$rc_dns1 -eq 0 ] && echo "OK (\$rtt_dns1)" || echo "DROP")
+
+    echo "Second \$sec (+\${from_up}ms): Gateway: \$status_gw | DNS1: \$status_dns1"
+
+    if [ \$rc_gw -ne 0 ] || [ \$rc_dns1 -ne 0 ]; then
         if [ "\$flap_blackout_detected" -eq 0 ]; then
             flap_blackout_detected=1
             first_drop_sec=\$sec
-            echo "--> FIRST GATEWAY DROP DETECTED at Second \$sec (+\${from_up}ms from up)!"
+            echo "--> PACKET DROP DETECTED at Second \$sec (+\${from_up}ms)!"
+        fi
+    else
+        if [ "\$flap_blackout_detected" -eq 1 ] && [ "\$recovery_sec" -eq 0 ]; then
+            recovery_sec=\$sec
+            echo "--> RECOVERED at Second \$sec (+\${from_up}ms)!"
+            break
         fi
     fi
     sleep 0.5
@@ -182,8 +192,10 @@ EOF
     my $ret = script_run('bash /tmp/normal_dns_test.sh', timeout => 120);
     script_run('rm -f /tmp/normal_dns_test.sh');
 
+    $self->collect_and_upload_all_logs;
+
     if (defined $ret && $ret == 99) {
-        die "Interface down/up blackout confirmed! Aborting test to collect all traces.";
+        die "Interface down/up blackout confirmed! Log uploaded to kea_server_all_logs.log.";
     }
 }
 
